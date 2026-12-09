@@ -10,7 +10,7 @@ from urllib.parse import parse_qsl, urlparse
 import websockets
 
 from .auth import MasterTenantProxy
-from .bus import BusConsumer, BusService
+from .bus import BusConsumer, BusMessage, BusService, Encoder
 from .exception import (
     AuthenticationError,
     AuthenticationExpiredError,
@@ -20,6 +20,7 @@ from .exception import (
     SessionProtocolError,
     UnsupportedVersionError,
 )
+from .protocol import SessionProtocolEncoder
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +86,7 @@ class Session:
         self._ws_ping_interval = config['websocket']['ping_interval']
         self._authenticator = authenticator
         self._protocol_version = 1
-        self._protocol_encoder = protocol_encoder
+        self._protocol_encoder: SessionProtocolEncoder = protocol_encoder
         self._protocol_decoder = protocol_decoder
         self._ws = ws
         self._path = path
@@ -235,11 +236,7 @@ class Session:
                     'unable to push event to websocket as session hasn\'t started yet'
                 )
                 continue
-            if self._protocol_version == 1:
-                payload = message.raw
-            else:
-                payload = self._protocol_encoder.encode_event(message.content)
-            await self._ws.send(payload)
+            await self._ws.send(self._event_encoder()(message))
 
     async def _task_authentification(self):
         await self._authenticator.run_check(self._consumer.get_token)
@@ -251,9 +248,15 @@ class Session:
         if not self._started or self._protocol_version == 2:
             await self._ws.send(self._protocol_encoder.encode_subscribe())
 
+    def _event_encoder(self) -> Encoder:
+        if self._protocol_version == 1:
+            return _raw_payload
+        return self._protocol_encoder.encode_bus_message
+
     async def _do_ws_start(self, msg):
         self._started = True
         await self._ws.send(self._protocol_encoder.encode_start())
+        self._consumer.attach_websocket(self._ws, self._event_encoder())
 
     async def _do_ws_token(self, msg):
         token = await self._authenticator.get_token(msg.value)
@@ -302,3 +305,7 @@ def _extract_token_id_from_headers(headers):
         if name.lower() == 'x-auth-token':
             return value
     return None
+
+
+def _raw_payload(message: BusMessage) -> str:
+    return message.raw

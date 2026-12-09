@@ -6,7 +6,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+from collections import defaultdict
+from collections.abc import Callable, Iterable
 from itertools import chain, cycle, repeat
 from multiprocessing import Value
 from secrets import token_hex
@@ -19,6 +20,7 @@ from aioamqp.envelope import Envelope
 from aioamqp.exceptions import AmqpClosedConnection, ChannelClosed
 from aioamqp.properties import Properties
 from wazo_auth_client.types import TokenDict
+from websockets.legacy.protocol import broadcast
 from xivo.auth_verifier import AccessCheck
 
 from .auth import MasterTenantProxy
@@ -32,6 +34,9 @@ from .exception import (
 )
 
 logger = logging.getLogger(__name__)
+
+Encoder = Callable[['BusMessage'], str]
+Broadcast = Callable[[Iterable[Any], str], None]
 
 
 def _user_header(user_uuid: str) -> str:
@@ -142,8 +147,11 @@ class _UserHelper:
 
 
 class _TenantEvents:
-    def __init__(self, connection: _BusConnection, config: dict[str, Any]):
+    def __init__(
+        self, connection: _BusConnection, config: dict[str, Any], broadcast: Broadcast
+    ):
         self._connection = connection
+        self._broadcast = broadcast
         self._exchange_name: str = config['bus']['exchange_name']
         self._origin_uuid: str = config['uuid']
         self._prefetch: int = config['bus']['consumer_prefetch']
@@ -285,15 +293,26 @@ class _TenantEvents:
         except EventPermissionError as exc:
             logger.debug('discarding event (reason: %s)', exc)
             return
+        websockets: defaultdict[Encoder, list[Any]] = defaultdict(list)
         for consumer in self._subscribers[tenant_uuid]:
-            if consumer.accepts(event):
+            if not consumer.accepts(event):
+                continue
+            target = consumer.broadcast_target()
+            if target is None:
                 consumer.deliver(event)
+                continue
+            websocket, encode = target
+            websockets[encode].append(websocket)
+        for encode, group in websockets.items():
+            self._broadcast(group, encode(event))
 
 
 class _BusConnection:
     _id_counter = Value('i', 1)
 
-    def __init__(self, url: str, config: dict[str, Any]):
+    def __init__(
+        self, url: str, config: dict[str, Any], broadcast: Broadcast = broadcast
+    ):
         self._id: int = self._get_unique_id()
         self._url: str = url
         self._closing = asyncio.Event()
@@ -302,7 +321,7 @@ class _BusConnection:
         self._protocol: AmqpProtocol = None  # type: ignore[assignment]
         self._transport: asyncio.Transport = None  # type: ignore[assignment]
         self._task: asyncio.Task = None  # type: ignore[assignment]
-        self.tenant_events = _TenantEvents(self, config)
+        self.tenant_events = _TenantEvents(self, config, broadcast)
 
     @classmethod
     def _get_unique_id(cls) -> int:
@@ -470,6 +489,7 @@ class BusConsumer:
         )
         self._event_names: set[str] = set()
         self._user_bound: bool = False
+        self._websocket: tuple[Any, Encoder] | None = None
 
     async def __aenter__(self):
         await self._start_consuming()
@@ -519,6 +539,24 @@ class BusConsumer:
     def accepts(self, event: BusMessage) -> bool:
         return self._is_subscribed(event.name) and self._has_access(event.acl)
 
+    @property
+    def websocket(self) -> tuple[Any, Encoder] | None:
+        return self._websocket
+
+    def attach_websocket(self, websocket: Any, encode: Encoder) -> None:
+        self._websocket = (websocket, encode)
+
+    def broadcast_target(self) -> tuple[Any, Encoder] | None:
+        # a broadcast skips the session queue and its drain: it must neither
+        # overtake queued events nor pile up behind a slow client
+        if self._websocket is None or not self._queue.empty():
+            return None
+        transport = self._websocket[0].transport
+        _, high_water = transport.get_write_buffer_limits()
+        if transport.get_write_buffer_size() >= high_water:
+            return None
+        return self._websocket
+
     def deliver(self, event: BusMessage) -> None:
         self._queue.put_nowait(event)
 
@@ -546,7 +584,7 @@ class BusConsumer:
             logger.debug('discarding event (reason: %s)', exc)
         else:
             if self._is_subscribed(event.name):
-                self._queue.put_nowait(event)
+                self.deliver(event)
 
     async def _start_consuming(self) -> None:
         try:
@@ -586,6 +624,7 @@ class BusConsumer:
         self._consumer_tag = await _consume(channel, self._on_message, self._amqp_queue)
 
     async def _release(self) -> None:
+        self._websocket = None
         try:
             # free this channel before the tenant unbinding opens one
             await self._close_channel()

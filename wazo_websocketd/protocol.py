@@ -1,4 +1,4 @@
-# Copyright 2016-2024 The Wazo Authors  (see the AUTHORS file)
+# Copyright 2016-2026 The Wazo Authors  (see the AUTHORS file)
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from __future__ import annotations
@@ -6,8 +6,12 @@ from __future__ import annotations
 import collections
 import json
 import logging
+from typing import TYPE_CHECKING, Any
 
 from .exception import SessionProtocolError
+
+if TYPE_CHECKING:
+    from .bus import BusMessage
 
 logger = logging.getLogger(__name__)
 
@@ -28,13 +32,18 @@ class SessionProtocolEncoder:
     def encode_token(self):
         return self._encode('token')
 
-    def encode_event(self, event):
+    def encode_event(self, event: dict[str, Any]) -> str:
         return self._encode("event", event)
+
+    def encode_bus_message(self, message: BusMessage) -> str:
+        return self.encode_event(message.content)
 
     def encode_pong(self, data):
         return self._encode("pong", data={"payload": data})
 
-    def _encode(self, operation, data=None, code=_CODE_SUCCESS):
+    def _encode(
+        self, operation: str, data: Any = None, code: int = _CODE_SUCCESS
+    ) -> str:
         return json.dumps({'op': operation, 'code': code, 'data': data})
 
 

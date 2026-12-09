@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from datetime import datetime
 from typing import Any
 from unittest.mock import Mock, sentinel
@@ -14,7 +14,7 @@ import pytest
 from aioamqp.exceptions import AmqpClosedConnection
 from xivo.auth_verifier import AccessCheck
 
-from ..bus import BusConsumer, BusMessage, _BusConnection
+from ..bus import BusConsumer, BusMessage, Encoder, _BusConnection
 from ..config import _DEFAULT_CONFIG
 from ..exception import (
     AuthenticationError,
@@ -68,9 +68,45 @@ def broker() -> FakeBroker:
     return FakeBroker()
 
 
+WRITE_LIMIT = 2**16
+
+
+class FakeTransport:
+    def __init__(self) -> None:
+        self.buffered = 0
+
+    def get_write_buffer_size(self) -> int:
+        return self.buffered
+
+    def get_write_buffer_limits(self) -> tuple[int, int]:
+        return WRITE_LIMIT // 4, WRITE_LIMIT
+
+
+class FakeWebSocket:
+    def __init__(self) -> None:
+        self.received: list[str] = []
+        self.transport = FakeTransport()
+
+
+class Broadcasts:
+    def __init__(self) -> None:
+        self.calls: list[tuple[list[FakeWebSocket], str]] = []
+
+    def __call__(self, websockets: Iterable[FakeWebSocket], message: str) -> None:
+        targets = list(websockets)
+        self.calls.append((targets, message))
+        for websocket in targets:
+            websocket.received.append(message)
+
+
 @pytest.fixture
-def connection(broker):
-    connection = _BusConnection('amqp://fake', CONFIG)
+def broadcasts() -> Broadcasts:
+    return Broadcasts()
+
+
+@pytest.fixture
+def connection(broker: FakeBroker, broadcasts: Broadcasts) -> _BusConnection:
+    connection = _BusConnection('amqp://fake', CONFIG, broadcast=broadcasts)
     connection._protocol = broker
     connection._connected.set()
     return connection
@@ -242,8 +278,7 @@ class TestBusConsumerLifecycle:
 class TestUserSession:
     @pytest.fixture
     async def user(self, connection: _BusConnection) -> AsyncIterator[BusConsumer]:
-        consumer = connection.spawn_consumer(CONFIG, _token(purpose='user'))
-        async with consumer:
+        async with _user(connection) as consumer:
             yield consumer
 
     async def test_binds_its_queue_once_whatever_it_subscribes_to(self, broker, user):
@@ -322,6 +357,79 @@ class TestTenantEvents:
 
             assert _received(alice) == ['foo']
             assert _received(bob) == ['foo']
+
+    async def test_a_tenant_event_is_encoded_once_per_format(
+        self, broker, connection, broadcasts
+    ):
+        tenant = str(uuid4())
+        alice = _user(connection, tenant)
+        bob = _user(connection, tenant)
+        carol = _user(connection, tenant, encode=_shouted_name)
+        async with alice, bob, carol:
+            for session in (alice, bob, carol):
+                await session.bind('foo')
+
+            await _publish(broker, alice, 'foo', to='*')
+
+        assert sorted(
+            (len(websockets), message) for websockets, message in broadcasts.calls
+        ) == [(1, 'FOO'), (2, 'foo')]
+
+    async def test_a_session_not_started_receives_tenant_events_through_its_queue(
+        self, broker, connection
+    ):
+        async with _user(connection, started=False) as alice:
+            await alice.bind('foo')
+
+            await _publish(broker, alice, 'foo', to='*')
+
+            assert _queued(alice) == ['foo']
+
+    async def test_a_tenant_event_follows_the_events_queued_before_it(
+        self, broker, connection
+    ):
+        async with _user(connection) as alice:
+            await alice.bind('*')
+
+            await _publish(broker, alice, 'foo')
+            await _publish(broker, alice, 'bar', to='*')
+
+            assert _queued(alice) == ['foo', 'bar']
+            assert _written(alice) == []
+
+    async def test_a_congested_session_receives_tenant_events_through_its_queue(
+        self, broker, connection
+    ):
+        tenant = str(uuid4())
+        async with _user(connection, tenant) as alice, _user(connection, tenant) as bob:
+            await alice.bind('foo')
+            await bob.bind('foo')
+            _websocket(alice).transport.buffered = WRITE_LIMIT
+
+            await _publish(broker, alice, 'foo', to='*')
+
+            assert _queued(alice) == ['foo']
+            assert _written(alice) == []
+            assert _written(bob) == ['foo']
+
+    async def test_a_leaving_session_receives_no_more_tenant_events(
+        self, broker, connection
+    ):
+        alice = await _user(connection).__aenter__()
+        await alice.bind('foo')
+        websocket = _websocket(alice)
+        gate = broker.hold('queue_bind')
+        bob_starting = asyncio.create_task(_user(connection).__aenter__())
+        await _settle()
+        alice_leaving = asyncio.create_task(alice.__aexit__(None, None, None))
+        await _settle()
+
+        await _publish(broker, alice, 'foo', to='*')
+
+        gate.set()
+        await alice_leaving
+        await (await bob_starting).__aexit__(None, None, None)
+        assert websocket.received == []
 
     async def test_a_tenant_event_is_filtered_per_session(self, broker, connection):
         tenant = str(uuid4())
@@ -569,10 +677,24 @@ def _user(
     connection: _BusConnection,
     tenant_uuid: str | None = None,
     acl: list[str] | None = None,
+    *,
+    started: bool = True,
+    encode: Encoder | None = None,
 ) -> BusConsumer:
     token = _token(purpose='user', tenant_uuid=tenant_uuid or str(uuid4()))
     token['acl'] = acl or ['some.acl']
-    return connection.spawn_consumer(CONFIG, token)
+    consumer = connection.spawn_consumer(CONFIG, token)
+    if started:
+        consumer.attach_websocket(FakeWebSocket(), encode or _name)
+    return consumer
+
+
+def _name(event: BusMessage) -> str:
+    return event.name
+
+
+def _shouted_name(event: BusMessage) -> str:
+    return event.name.upper()
 
 
 def _admin(connection: _BusConnection) -> BusConsumer:
@@ -582,6 +704,12 @@ def _admin(connection: _BusConnection) -> BusConsumer:
 async def _settle() -> None:
     for _ in range(5):
         await asyncio.sleep(0)
+
+
+def _websocket(consumer: BusConsumer) -> FakeWebSocket:
+    assert consumer.websocket is not None
+    websocket: FakeWebSocket = consumer.websocket[0]
+    return websocket
 
 
 def _uuid(consumer: BusConsumer) -> str:
@@ -609,11 +737,24 @@ async def _publish(
     )
 
 
-def _received(consumer):
+def _received(consumer: BusConsumer) -> list[str]:
+    return _queued(consumer) + _written(consumer)
+
+
+def _queued(consumer: BusConsumer) -> list[str]:
     events = []
     while not consumer._queue.empty():
         item = consumer._queue.get_nowait()
         events.append(
             item.name if isinstance(item, BusMessage) else type(item).__name__
         )
+    return events
+
+
+def _written(consumer: BusConsumer) -> list[str]:
+    if consumer.websocket is None:
+        return []
+    websocket, _ = consumer.websocket
+    events = list(websocket.received)
+    websocket.received.clear()
     return events

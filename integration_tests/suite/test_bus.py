@@ -148,6 +148,23 @@ class TestBus(IntegrationTest):
             await self.bus_client.publish(event, user_uuid='*')
             self.assertEqual(event, await self.websocketd_client.recv_msg())
 
+    async def test_user_receives_tenant_events_v2(self):
+        event = {'name': 'foo', 'required_acl': 'event.foo'}
+
+        async with self._connect(event, version=2):
+            await self.bus_client.publish(event, user_uuid='*')
+            self.assertEqual(
+                {'op': 'event', 'code': 0, 'data': event},
+                await self.websocketd_client.recv_msg(),
+            )
+
+    async def test_user_dont_receive_tenant_events_before_start(self):
+        event = {'name': 'foo', 'required_acl': 'event.foo'}
+
+        async with self._connect(event, start=False):
+            await self.bus_client.publish(event, user_uuid='*')
+            await self.websocketd_client.wait_for_nothing()
+
     async def test_user_dont_receive_tenant_events_without_acl(self):
         event = {'name': 'foo', 'required_acl': 'event.foo'}
         forbidden = {'name': 'foo', 'required_acl': 'event.forbidden'}
@@ -331,6 +348,7 @@ class TestBus(IntegrationTest):
         purpose: str = 'user',
         admin: bool = False,
         client: WebSocketdClient | None = None,
+        start: bool = True,
     ) -> AsyncIterator[None]:
         client = client or self.websocketd_client
         token = self.auth_client.make_token(
@@ -343,7 +361,8 @@ class TestBus(IntegrationTest):
         await self.bus_client.connect()
         await client.connect_and_wait_for_init(token, version=version)
         await client.op_subscribe(event['name'])
-        await client.op_start()
+        if start:
+            await client.op_start()
         try:
             yield
         finally:
