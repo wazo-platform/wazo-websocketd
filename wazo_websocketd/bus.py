@@ -1,4 +1,4 @@
-# Copyright 2016-2025 The Wazo Authors  (see the AUTHORS file)
+# Copyright 2016-2026 The Wazo Authors  (see the AUTHORS file)
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from __future__ import annotations
@@ -303,38 +303,13 @@ class BusConsumer:
         return response['queue']
 
     def _decode_content(self, content: bytes, properties: Properties) -> BusMessage:
-        headers = properties.headers
-        try:
-            decoded = content.decode('utf-8')
-            message = json.loads(decoded)
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise InvalidEvent('unable to decode message')
-
-        if not isinstance(message, dict):
-            raise InvalidEvent('invalid message format (not a dict)')
-
-        event_name = headers.get('name') or message.get('name')
-        if not event_name:
-            raise InvalidEvent('event is missing `name` field')
-
-        if 'required_acl' not in headers:
-            raise EventPermissionError(f'event `{event_name}` doesn\'t contain ACLs`')
-        acl = headers.get('required_acl')
-
-        if isinstance(acl, bytes):
-            acl = acl.decode('utf-8')
-        if acl and not isinstance(acl, str):
-            raise InvalidEvent(
-                'event ACL is not a string (type: %s)', type(acl).__name__
-            )
-
-        if not self._has_access(acl):
+        event = _parse_event(content, properties)
+        if not self._has_access(event.acl):
             raise EventPermissionError(
                 f'user `{self._user.uuid}` doesn\'t have '
-                f'the required ACL for event `{event_name}` (missing: {acl})'
+                f'the required ACL for event `{event.name}` (missing: {event.acl})'
             )
-
-        return BusMessage(event_name, headers, acl, message, decoded)
+        return event
 
     def _generate_bindings(self, event_name: str) -> list[dict]:
         binding = {}
@@ -351,7 +326,7 @@ class BusConsumer:
             binding | {'user_uuid:*': True},
         ]
 
-    def _has_access(self, acl: str) -> bool:
+    def _has_access(self, acl: str | None) -> bool:
         return self._access.matches_required_access(acl)
 
     async def _on_message(
@@ -436,6 +411,33 @@ class BusMessage(NamedTuple):
     acl: str | None
     content: dict
     raw: str
+
+
+def _parse_event(content: bytes, properties: Properties) -> BusMessage:
+    headers = properties.headers
+    try:
+        decoded = content.decode('utf-8')
+        message = json.loads(decoded)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise InvalidEvent('unable to decode message')
+
+    if not isinstance(message, dict):
+        raise InvalidEvent('invalid message format (not a dict)')
+
+    event_name = headers.get('name') or message.get('name')
+    if not event_name:
+        raise InvalidEvent('event is missing `name` field')
+
+    if 'required_acl' not in headers:
+        raise EventPermissionError(f'event `{event_name}` doesn\'t contain ACLs`')
+    acl = headers.get('required_acl')
+
+    if isinstance(acl, bytes):
+        acl = acl.decode('utf-8')
+    if acl and not isinstance(acl, str):
+        raise InvalidEvent('event ACL is not a string (type: %s)', type(acl).__name__)
+
+    return BusMessage(event_name, headers, acl, message, decoded)
 
 
 class BusService:
