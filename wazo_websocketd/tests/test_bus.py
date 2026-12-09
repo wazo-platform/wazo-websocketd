@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from unittest.mock import Mock, sentinel
 from uuid import uuid4
@@ -186,6 +187,16 @@ class TestBusBindings:
         assert consumer._generate_bindings('*') == [{'origin_uuid': origin_uuid}]
 
 
+class TestBusConnection:
+    async def test_getting_a_channel_leaves_no_task_behind(self, connection):
+        tasks = asyncio.all_tasks()
+
+        await connection.get_channel()
+        await _settle()
+
+        assert asyncio.all_tasks() == tasks
+
+
 class TestBusConsumerLifecycle:
     async def test_a_started_consumer_consumes_its_own_queue(self, broker, connection):
         consumer = connection.spawn_consumer(CONFIG, _token())
@@ -209,3 +220,8 @@ class TestBusConsumerLifecycle:
 
         assert consumer not in connection._consumers
         assert not any(channel.is_open for channel in broker.channels)
+
+
+async def _settle():
+    for _ in range(5):
+        await asyncio.sleep(0)

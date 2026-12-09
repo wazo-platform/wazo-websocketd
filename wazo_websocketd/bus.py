@@ -202,7 +202,11 @@ class _BusConnection:
             asyncio.create_task(self._closing.wait()),
             asyncio.create_task(self._connected.wait()),
         ]
-        await asyncio.wait(futs, return_when=asyncio.FIRST_COMPLETED)
+        try:
+            await asyncio.wait(futs, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for fut in futs:
+                fut.cancel()
         if self.is_closing:
             raise BusConnectionError(f'[connection {self._id}] connection is closing')
 
