@@ -32,6 +32,15 @@ from .exception import (
 logger = logging.getLogger(__name__)
 
 
+async def _close_quietly(channel: Channel) -> None:
+    if not channel.is_open:
+        return
+    try:
+        await channel.close()
+    except (AmqpClosedConnection, ChannelClosed) as exc:
+        logger.debug('error while closing channel: %s', exc)
+
+
 class _UserHelper:
     def __init__(self, token: TokenDict):
         self._token = token
@@ -179,7 +188,7 @@ class _BusConnection:
         self._consumers.append(consumer)
         return consumer
 
-    def remove_consumer(self, consumer):
+    def remove_consumer(self, consumer: BusConsumer) -> None:
         if consumer not in self._consumers:
             raise ValueError('consumer does not belong to this connection')
         self._consumers.remove(consumer)
@@ -254,7 +263,7 @@ class BusConsumer:
         return self
 
     async def __aexit__(self, *args):
-        await self._stop_consuming()
+        await self._release()
 
     def __aiter__(self):
         return self
@@ -348,18 +357,13 @@ class BusConsumer:
             await channel.basic_client_ack(envelope.delivery_tag, multiple=True)
 
     async def _start_consuming(self) -> None:
-        channel = self._channel = await self._connection.get_channel(wait=False)
-        exchange = self._exchange_name
-
-        if not self._user.is_master_tenant():
-            exchange = await self._create_tenant_exchange(channel, self._exchange_name)
-        self._bound_exchange = exchange
-
-        # Create exclusive queue on exchange
-        self._amqp_queue = await self._create_queue(channel, self._prefetch)
-
-        # Start consuming on queue
-        self._consumer_tag = await self._consume_queue(channel, self._amqp_queue)
+        try:
+            await self._open()
+        except BaseException as exc:
+            await self._release()
+            if isinstance(exc, (AmqpClosedConnection, ChannelClosed)):
+                raise BusConnectionError(f'unable to start consuming: {exc}')
+            raise
 
         if self._user.is_master_tenant():
             logger.debug('user `%s` connected as global admin', self._user.uuid)
@@ -368,12 +372,27 @@ class BusConsumer:
         else:
             logger.debug('user `%s` connected as user', self._user.uuid)
 
-    async def _stop_consuming(self) -> None:
-        if self._channel.is_open:
-            if self._consumer_tag is not None:
-                await self._channel.basic_cancel(self._consumer_tag)
-            await self._channel.close()
-        self._connection.remove_consumer(self)
+    async def _open(self) -> None:
+        channel = self._channel = await self._connection.get_channel(wait=False)
+        exchange = self._exchange_name
+
+        if not self._user.is_master_tenant():
+            exchange = await self._create_tenant_exchange(channel, self._exchange_name)
+        self._bound_exchange = exchange
+
+        self._amqp_queue = await self._create_queue(channel, self._prefetch)
+        self._consumer_tag = await self._consume_queue(channel, self._amqp_queue)
+
+    async def _release(self) -> None:
+        try:
+            if self._channel is not None and self._channel.is_open:
+                if self._consumer_tag is not None:
+                    await self._channel.basic_cancel(self._consumer_tag)
+                await _close_quietly(self._channel)
+        except (AmqpClosedConnection, ChannelClosed) as exc:
+            logger.debug('error while cancelling consumer: %s', exc)
+        finally:
+            self._connection.remove_consumer(self)
 
     async def bind(self, event_name: str) -> None:
         for binding in self._generate_bindings(event_name):

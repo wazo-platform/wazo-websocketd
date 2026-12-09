@@ -10,9 +10,18 @@ from uuid import uuid4
 import pytest
 from xivo.auth_verifier import AccessCheck
 
-from ..bus import BusConsumer, BusMessage
+from ..bus import BusConsumer, BusMessage, _BusConnection
 from ..config import _DEFAULT_CONFIG
-from ..exception import BusConnectionLostError, EventPermissionError, InvalidEvent
+from ..exception import (
+    BusConnectionError,
+    BusConnectionLostError,
+    EventPermissionError,
+    InvalidEvent,
+)
+from .fake_amqp import FakeBroker
+
+ORIGIN_UUID = 'origin-uuid'
+CONFIG = dict(_DEFAULT_CONFIG, uuid=ORIGIN_UUID)
 
 
 def _token(**metadata):
@@ -47,6 +56,19 @@ def _consumer(origin_uuid=None, **metadata):
 
 def _properties(**headers):
     return Mock(headers=headers)
+
+
+@pytest.fixture
+def broker() -> FakeBroker:
+    return FakeBroker()
+
+
+@pytest.fixture
+def connection(broker):
+    connection = _BusConnection('amqp://fake')
+    connection._protocol = broker
+    connection._connected.set()
+    return connection
 
 
 class TestBusDecoding:
@@ -162,3 +184,28 @@ class TestBusBindings:
             {'name': 'some_event', 'origin_uuid': origin_uuid},
         ]
         assert consumer._generate_bindings('*') == [{'origin_uuid': origin_uuid}]
+
+
+class TestBusConsumerLifecycle:
+    async def test_a_started_consumer_consumes_its_own_queue(self, broker, connection):
+        consumer = connection.spawn_consumer(CONFIG, _token())
+
+        async with consumer:
+            assert broker.queues_like('wazo-websocketd.user-')
+
+        assert not broker.queues_like('wazo-websocketd.user-')
+        assert consumer not in connection._consumers
+
+    @pytest.mark.parametrize('operation', ['exchange', 'queue', 'basic_consume'])
+    async def test_a_consumer_failing_to_start_is_released(
+        self, broker, connection, operation
+    ):
+        broker.fail(operation)
+        consumer = connection.spawn_consumer(CONFIG, _token())
+
+        with pytest.raises(BusConnectionError):
+            async with consumer:
+                pass
+
+        assert consumer not in connection._consumers
+        assert not any(channel.is_open for channel in broker.channels)
