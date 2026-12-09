@@ -11,6 +11,7 @@ from unittest.mock import Mock, sentinel
 from uuid import uuid4
 
 import pytest
+from aioamqp.exceptions import AmqpClosedConnection
 from xivo.auth_verifier import AccessCheck
 
 from ..bus import BusConsumer, BusMessage, _BusConnection
@@ -69,7 +70,7 @@ def broker() -> FakeBroker:
 
 @pytest.fixture
 def connection(broker):
-    connection = _BusConnection('amqp://fake')
+    connection = _BusConnection('amqp://fake', CONFIG)
     connection._protocol = broker
     connection._connected.set()
     return connection
@@ -164,6 +165,12 @@ class TestBusDispatching:
             async for _ in self.consumer:
                 pass
 
+    async def test_a_lost_connection_is_reported_once(self):
+        await self.consumer.connection_lost()
+        await self.consumer.connection_lost()
+
+        assert _received(self.consumer) == ['BusConnectionLostError']
+
     async def test_a_queued_event_is_handed_to_the_consumer(self):
         event = BusMessage(
             'foo', sentinel.headers, 'some.acl', sentinel.payload, sentinel.content
@@ -216,12 +223,13 @@ class TestBusConsumerLifecycle:
         assert not broker.queues_like('wazo-websocketd.user-')
         assert consumer not in connection._consumers
 
-    @pytest.mark.parametrize('operation', ['exchange', 'queue', 'basic_consume'])
+    @pytest.mark.parametrize('admin', [False, True], ids=['user', 'admin'])
+    @pytest.mark.parametrize('operation', ['queue', 'basic_consume'])
     async def test_a_consumer_failing_to_start_is_released(
-        self, broker, connection, operation
+        self, broker, connection, operation, admin
     ):
         broker.fail(operation)
-        consumer = connection.spawn_consumer(CONFIG, _token())
+        consumer = connection.spawn_consumer(CONFIG, _token(admin=admin))
 
         with pytest.raises(BusConnectionError):
             async with consumer:
@@ -244,10 +252,7 @@ class TestUserSession:
         await user.bind('*')
 
         [queue] = broker.queues_like('wazo-websocketd.user-')
-        assert broker.bindings(queue) == [
-            {f'user_uuid:{_uuid(user)}': True},
-            {'user_uuid:*': True},
-        ]
+        assert broker.bindings(queue) == [{f'user_uuid:{_uuid(user)}': True}]
 
     async def test_receives_only_subscribed_events(self, broker, user):
         await user.bind('foo')
@@ -295,10 +300,255 @@ class TestUserSession:
         assert _received(user) == []
 
 
+TENANTS_QUEUE = 'wazo-websocketd.tenants.'
+
+
+class TestTenantEvents:
+    async def test_sessions_of_a_tenant_share_one_binding(self, broker, connection):
+        tenant = str(uuid4())
+        async with _user(connection, tenant), _user(connection, tenant):
+            [queue] = broker.queues_like(TENANTS_QUEUE)
+            assert broker.bindings(queue) == [{'user_uuid:*': True}]
+
+    async def test_a_tenant_event_reaches_each_subscribed_session_once(
+        self, broker, connection
+    ):
+        tenant = str(uuid4())
+        async with _user(connection, tenant) as alice, _user(connection, tenant) as bob:
+            await alice.bind('foo')
+            await bob.bind('*')
+
+            await _publish(broker, alice, 'foo', to='*')
+
+            assert _received(alice) == ['foo']
+            assert _received(bob) == ['foo']
+
+    async def test_a_tenant_event_is_filtered_per_session(self, broker, connection):
+        tenant = str(uuid4())
+        alice = _user(connection, tenant)
+        bob = _user(connection, tenant)
+        carol = _user(connection, tenant, acl=['other.acl'])
+        async with alice, bob, carol:
+            await alice.bind('foo')
+            await bob.bind('bar')
+            await carol.bind('foo')
+
+            await _publish(broker, alice, 'foo', to='*')
+
+            assert _received(alice) == ['foo']
+            assert _received(bob) == []
+            assert _received(carol) == []
+
+    async def test_a_malformed_tenant_event_leaves_the_next_ones_flowing(
+        self, broker, connection
+    ):
+        async with _user(connection) as alice:
+            await alice.bind('foo')
+
+            await _publish(broker, alice, 'foo', to='*', acl=2)
+            await _publish(broker, alice, 'foo', to='*')
+
+            assert _received(alice) == ['foo']
+
+    async def test_a_tenant_event_does_not_reach_other_tenants(
+        self, broker, connection
+    ):
+        async with _user(connection) as alice, _user(connection) as bob:
+            await alice.bind('foo')
+            await bob.bind('foo')
+
+            await _publish(broker, alice, 'foo', to='*')
+
+            assert _received(alice) == ['foo']
+            assert _received(bob) == []
+
+    async def test_the_binding_lasts_until_the_last_session_leaves(
+        self, broker, connection
+    ):
+        tenant = str(uuid4())
+        alice = _user(connection, tenant)
+        async with _user(connection, tenant):
+            async with alice:
+                pass
+            [queue] = broker.queues_like(TENANTS_QUEUE)
+            assert broker.bindings(queue) == [{'user_uuid:*': True}]
+
+        assert broker.bindings(queue) == []
+
+    async def test_a_bound_tenant_does_not_wait_for_another_tenant_binding(
+        self, broker, connection
+    ):
+        async with _user(connection) as alice:
+            gate = broker.hold('queue_bind')
+            bob = _user(connection)
+            bob_starting = asyncio.create_task(bob.__aenter__())
+            await _settle()
+
+            carol = _user(connection, _tenant(alice))
+            carol_starting = asyncio.create_task(carol.__aenter__())
+            await _settle()
+            carol_started = carol_starting.done()
+
+            gate.set()
+            for starting in (bob_starting, carol_starting):
+                await (await starting).__aexit__(None, None, None)
+            assert carol_started
+
+    async def test_a_session_leaving_a_bound_tenant_does_not_wait_for_a_binding(
+        self, broker, connection
+    ):
+        tenant = str(uuid4())
+        async with _user(connection, tenant):
+            alice = await _user(connection, tenant).__aenter__()
+            gate = broker.hold('queue_bind')
+            bob_starting = asyncio.create_task(_user(connection).__aenter__())
+            await _settle()
+
+            alice_leaving = asyncio.create_task(alice.__aexit__(None, None, None))
+            await _settle()
+            alice_left = alice_leaving.done()
+
+            gate.set()
+            await alice_leaving
+            await (await bob_starting).__aexit__(None, None, None)
+            assert alice_left
+
+    async def test_a_tenant_can_subscribe_again_after_its_sessions_left(
+        self, broker, connection
+    ):
+        tenant = str(uuid4())
+        async with _user(connection, tenant):
+            pass
+
+        async with _user(connection, tenant) as alice:
+            await alice.bind('foo')
+            await _publish(broker, alice, 'foo', to='*')
+
+            assert _received(alice) == ['foo']
+
+    async def test_losing_the_shared_channel_ends_tenant_sessions(
+        self, broker, connection
+    ):
+        async with _user(connection) as alice, _admin(connection) as admin:
+            [queue] = broker.queues_like(TENANTS_QUEUE)
+            broker.consuming_channel(queue).kill()
+            await _settle()
+
+            assert _received(alice) == ['BusConnectionLostError']
+            assert _received(admin) == []
+
+        async with _user(connection) as bob:
+            await bob.bind('foo')
+            await _publish(broker, bob, 'foo', to='*')
+
+            assert _received(bob) == ['foo']
+
+    async def test_a_cancelled_shared_consumer_ends_tenant_sessions(
+        self, broker, connection
+    ):
+        async with _user(connection) as alice:
+            [queue] = broker.queues_like(TENANTS_QUEUE)
+            await broker.cancel_consumer(queue)
+            await _settle()
+
+            assert _received(alice) == ['BusConnectionLostError']
+
+        async with _user(connection) as bob:
+            await bob.bind('foo')
+            await _publish(broker, bob, 'foo', to='*')
+
+            assert _received(bob) == ['foo']
+
+    async def test_a_session_replaces_a_shared_channel_closed_unnoticed(
+        self, broker, connection
+    ):
+        async with _user(connection) as alice:
+            [queue] = broker.queues_like(TENANTS_QUEUE)
+            broker.consuming_channel(queue).kill()
+
+            async with _user(connection, _tenant(alice)) as bob:
+                await bob.bind('foo')
+                await _publish(broker, bob, 'foo', to='*')
+
+                assert _received(alice) == ['BusConnectionLostError']
+                assert _received(bob) == ['foo']
+
+    async def test_a_lost_bus_connection_is_not_retried_by_the_binding(
+        self, broker, connection
+    ):
+        broker.fail('exchange', error=AmqpClosedConnection)
+
+        with pytest.raises(BusConnectionError):
+            async with _user(connection):
+                pass
+
+    async def test_a_session_leaving_during_a_bus_outage_is_released(self, connection):
+        alice = await _user(connection).__aenter__()
+        connection._connected.clear()
+
+        await alice.__aexit__(None, None, None)
+
+        assert alice not in connection._consumers
+
+    async def test_a_transient_binding_failure_is_retried(self, broker, connection):
+        broker.fail('queue_bind')
+
+        async with _user(connection) as alice:
+            await alice.bind('foo')
+            await _publish(broker, alice, 'foo', to='*')
+
+            assert _received(alice) == ['foo']
+
+    async def test_a_session_whose_tenant_cannot_be_bound_is_refused(
+        self, broker, connection
+    ):
+        async with _user(connection) as alice:
+            await alice.bind('foo')
+            broker.fail('exchange', times=10)
+            bob = _user(connection)
+
+            with pytest.raises(BusConnectionError):
+                async with bob:
+                    pass
+
+            assert bob not in connection._consumers
+            await _publish(broker, alice, 'foo', to='*')
+            assert _received(alice) == ['foo']
+
+    @pytest.mark.parametrize('operation', ['queue', 'basic_consume'])
+    async def test_a_session_failing_after_subscribing_releases_its_tenant(
+        self, broker, connection, operation
+    ):
+        tenant = str(uuid4())
+        async with _user(connection, tenant):
+            broker.fail(operation)
+            with pytest.raises(BusConnectionError):
+                async with _user(connection, tenant):
+                    pass
+            [queue] = broker.queues_like(TENANTS_QUEUE)
+
+        assert broker.bindings(queue) == []
+
+    async def test_a_failed_unbinding_leaves_other_tenants_untouched(
+        self, broker, connection
+    ):
+        async with _user(connection) as alice:
+            await alice.bind('foo')
+            broker.fail('queue_unbind')
+            async with _user(connection):
+                pass
+
+            await _publish(broker, alice, 'foo', to='*')
+            assert _received(alice) == ['foo']
+
+    async def test_admin_sessions_do_not_use_the_shared_queue(self, broker, connection):
+        async with _admin(connection):
+            assert broker.queues_like(TENANTS_QUEUE) == []
+
+
 class TestAdminSession:
     async def test_receives_subscribed_events_of_every_user(self, broker, connection):
-        admin = connection.spawn_consumer(CONFIG, _token(purpose='user', admin=True))
-        async with admin:
+        async with _admin(connection) as admin:
             await admin.bind('foo')
             await admin.bind('bar')
             await admin.unbind('foo')
@@ -310,10 +560,23 @@ class TestAdminSession:
             assert _received(admin) == ['bar']
 
     async def test_refuses_a_renewed_token_without_admin_rights(self, connection):
-        admin = connection.spawn_consumer(CONFIG, _token(purpose='user', admin=True))
-        async with admin:
+        async with _admin(connection) as admin:
             with pytest.raises(AuthenticationError):
                 admin.set_token(_token(purpose='user', tenant_uuid=_tenant(admin)))
+
+
+def _user(
+    connection: _BusConnection,
+    tenant_uuid: str | None = None,
+    acl: list[str] | None = None,
+) -> BusConsumer:
+    token = _token(purpose='user', tenant_uuid=tenant_uuid or str(uuid4()))
+    token['acl'] = acl or ['some.acl']
+    return connection.spawn_consumer(CONFIG, token)
+
+
+def _admin(connection: _BusConnection) -> BusConsumer:
+    return connection.spawn_consumer(CONFIG, _token(purpose='user', admin=True))
 
 
 async def _settle() -> None:
@@ -349,5 +612,8 @@ async def _publish(
 def _received(consumer):
     events = []
     while not consumer._queue.empty():
-        events.append(consumer._queue.get_nowait().name)
+        item = consumer._queue.get_nowait()
+        events.append(
+            item.name if isinstance(item, BusMessage) else type(item).__name__
+        )
     return events

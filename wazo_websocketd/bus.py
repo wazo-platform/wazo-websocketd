@@ -6,10 +6,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from itertools import chain, cycle, repeat
 from multiprocessing import Value
 from secrets import token_hex
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import aioamqp
 from aioamqp import AmqpProtocol
@@ -31,6 +32,57 @@ from .exception import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _user_header(user_uuid: str) -> str:
+    return f'user_uuid:{user_uuid}'
+
+
+_TENANT_BROADCAST = {_user_header('*'): True}
+_TENANT_BIND_ATTEMPTS = 3
+
+
+def _tenant_exchange_name(tenant_uuid: str) -> str:
+    return BusConsumer._generate_name(f'tenant-{tenant_uuid}')
+
+
+async def _declare_tenant_exchange(
+    channel: Channel, upstream: str, tenant_uuid: str, origin_uuid: str
+) -> str:
+    exchange = _tenant_exchange_name(tenant_uuid)
+    await channel.exchange(exchange, 'headers', durable=False, auto_delete=True)
+    await channel.exchange_bind(
+        exchange,
+        upstream,
+        '',
+        arguments={'origin_uuid': origin_uuid, 'tenant_uuid': tenant_uuid},
+    )
+    return exchange
+
+
+def _user_binding(user_uuid: str) -> dict[str, bool]:
+    # users don't need origin_uuid because the tenant exchange takes care of it,
+    # and tenant-wide events reach them through the connection's tenant events
+    return {_user_header(user_uuid): True}
+
+
+async def _declare_exclusive_queue(channel: Channel, name: str, prefetch: int) -> str:
+    await channel.basic_qos(prefetch_count=prefetch, connection_global=False)
+    response = await channel.queue(
+        name, durable=False, auto_delete=True, exclusive=True
+    )
+    queue: str | None = response['queue']
+    if queue is None:
+        raise BusConnectionError
+    return queue
+
+
+async def _consume(channel: Channel, callback: Callable[..., Any], queue: str) -> str:
+    response = await channel.basic_consume(callback, queue, exclusive=True)
+    consumer_tag: str | None = response['consumer_tag']
+    if consumer_tag is None:
+        raise BusConnectionError
+    return consumer_tag
 
 
 async def _close_quietly(channel: Channel) -> None:
@@ -89,10 +141,159 @@ class _UserHelper:
         return self._token['metadata']['uuid']
 
 
+class _TenantEvents:
+    def __init__(self, connection: _BusConnection, config: dict[str, Any]):
+        self._connection = connection
+        self._exchange_name: str = config['bus']['exchange_name']
+        self._origin_uuid: str = config['uuid']
+        self._prefetch: int = config['bus']['consumer_prefetch']
+        self._subscribers: dict[str, set[BusConsumer]] = {}
+        self._lock = asyncio.Lock()
+        self._channel: Channel | None = None
+        self._queue: str = ''
+        self._watcher: asyncio.Task[None] | None = None
+        self._closer: asyncio.Task[None] | None = None
+
+    async def subscribe(self, tenant_uuid: str, consumer: BusConsumer) -> str:
+        # a bound tenant needs no round trip: don't queue behind another tenant's bind
+        subscribers = self._subscribers.get(tenant_uuid)
+        if subscribers and self._channel is not None and self._channel.is_open:
+            subscribers.add(consumer)
+            return _tenant_exchange_name(tenant_uuid)
+
+        async with self._lock:
+            if self._channel is not None and not self._channel.is_open:
+                await self._lose(self._channel)
+            if self._channel is None:
+                await self._open()
+            if tenant_uuid not in self._subscribers:
+                await self._bind(tenant_uuid)
+                self._subscribers[tenant_uuid] = set()
+            self._subscribers[tenant_uuid].add(consumer)
+        return _tenant_exchange_name(tenant_uuid)
+
+    async def unsubscribe(self, tenant_uuid: str, consumer: BusConsumer) -> None:
+        subscribers = self._subscribers.get(tenant_uuid)
+        if not subscribers or consumer not in subscribers:
+            return
+        # the tenant stays bound for the others: no round trip, no lock
+        if len(subscribers) > 1:
+            subscribers.remove(consumer)
+            return
+
+        async with self._lock:
+            subscribers = self._subscribers.get(tenant_uuid)
+            if not subscribers or consumer not in subscribers:
+                return
+            subscribers.remove(consumer)
+            if subscribers:
+                return
+            del self._subscribers[tenant_uuid]
+            await self._unbind(tenant_uuid)
+
+    async def _open(self) -> None:
+        channel = await self._connection.get_channel(wait=False)
+        queue = BusConsumer._generate_name('tenants', token_hex(3))
+        try:
+            await _declare_exclusive_queue(channel, queue, self._prefetch)
+            await _consume(channel, self._on_message, queue)
+        except (AmqpClosedConnection, ChannelClosed) as exc:
+            await _close_quietly(channel)
+            raise BusConnectionError(f'unable to open the tenant events queue: {exc}')
+        channel.add_cancellation_callback(self._on_cancelled)
+        self._channel, self._queue = channel, queue
+        # asyncio only keeps weak references to tasks
+        self._watcher = asyncio.create_task(self._watch(channel))
+
+    async def _on_cancelled(self, channel: Channel, consumer_tag: str) -> None:
+        logger.info('tenant events consumer `%s` cancelled by the bus', consumer_tag)
+        # the reader runs this callback: awaiting the close here would never end
+        self._closer = asyncio.create_task(_close_quietly(channel))
+
+    async def _watch(self, channel: Channel) -> None:
+        await channel.close_event.wait()
+        async with self._lock:
+            await self._lose(channel)
+
+    async def _lose(self, channel: Channel) -> None:
+        if self._channel is not channel:
+            return
+        self._channel = None
+        orphans = [c for subscribers in self._subscribers.values() for c in subscribers]
+        self._subscribers.clear()
+        logger.info('tenant events channel closed, ending %d sessions', len(orphans))
+        await asyncio.gather(*(consumer.connection_lost() for consumer in orphans))
+
+    async def _bind(self, tenant_uuid: str) -> None:
+        for _ in range(_TENANT_BIND_ATTEMPTS):
+            # a failed operation closes its channel, which must not be the shared one
+            channel = await self._connection.get_channel(wait=False)
+            try:
+                exchange = await _declare_tenant_exchange(
+                    channel, self._exchange_name, tenant_uuid, self._origin_uuid
+                )
+                await channel.queue_bind(
+                    self._queue, exchange, '', arguments=_TENANT_BROADCAST
+                )
+            except ChannelClosed as exc:
+                # the auto-deleted tenant exchange can vanish before it is bound
+                logger.info('binding tenant `%s` failed: %s', tenant_uuid, exc)
+            else:
+                return
+            finally:
+                await _close_quietly(channel)
+        raise BusConnectionError(f'unable to bind tenant `{tenant_uuid}`')
+
+    async def _unbind(self, tenant_uuid: str) -> None:
+        try:
+            channel = await self._connection.get_channel(wait=False)
+        except BusConnectionError:
+            return
+        try:
+            await channel.queue_unbind(
+                self._queue,
+                _tenant_exchange_name(tenant_uuid),
+                '',
+                arguments=_TENANT_BROADCAST,
+            )
+        except (AmqpClosedConnection, ChannelClosed) as exc:
+            logger.info('unbinding tenant `%s` failed: %s', tenant_uuid, exc)
+        finally:
+            await _close_quietly(channel)
+
+    async def _on_message(
+        self,
+        channel: Channel,
+        content: bytes,
+        envelope: Envelope,
+        properties: Properties,
+    ) -> None:
+        try:
+            self._dispatch(content, properties)
+        finally:
+            await channel.basic_client_ack(envelope.delivery_tag, multiple=True)
+
+    def _dispatch(self, content: bytes, properties: Properties) -> None:
+        tenant_uuid = (properties.headers or {}).get('tenant_uuid')
+        if not isinstance(tenant_uuid, str) or tenant_uuid not in self._subscribers:
+            return
+        try:
+            event = _parse_event(content, properties)
+        except InvalidEvent as exc:
+            logger.error('error during message decoding (reason: %s)', exc)
+            return
+        except EventPermissionError as exc:
+            logger.debug('discarding event (reason: %s)', exc)
+            return
+        for consumer in self._subscribers[tenant_uuid]:
+            if consumer.accepts(event):
+                consumer.deliver(event)
+
+
 class _BusConnection:
     _id_counter = Value('i', 1)
 
-    def __init__(self, url: str):
+    def __init__(self, url: str, config: dict[str, Any]):
         self._id: int = self._get_unique_id()
         self._url: str = url
         self._closing = asyncio.Event()
@@ -101,6 +302,7 @@ class _BusConnection:
         self._protocol: AmqpProtocol = None  # type: ignore[assignment]
         self._transport: asyncio.Transport = None  # type: ignore[assignment]
         self._task: asyncio.Task = None  # type: ignore[assignment]
+        self.tenant_events = _TenantEvents(self, config)
 
     @classmethod
     def _get_unique_id(cls) -> int:
@@ -213,9 +415,9 @@ class _BusConnection:
 
 
 class _BusConnectionPool:
-    def __init__(self, url: str, pool_size: int):
+    def __init__(self, url: str, pool_size: int, config: dict[str, Any]):
         self._loop = asyncio.get_event_loop()
-        self._connections = [_BusConnection(url) for _ in range(pool_size)]
+        self._connections = [_BusConnection(url, config) for _ in range(pool_size)]
         self._tasks: set = set()
         self._iterator = cycle(self._connections)
 
@@ -262,7 +464,10 @@ class BusConsumer:
         self._prefetch: int = config['bus']['consumer_prefetch']
         self._origin_uuid: str = config['uuid']
         self._queue: asyncio.Queue = asyncio.Queue()
-        self._filters_events: bool = not self._user.is_admin()
+        self._lost: bool = False
+        self._tenant_uuid: str | None = (
+            None if self._user.is_admin() else self._user.tenant_uuid
+        )
         self._event_names: set[str] = set()
         self._user_bound: bool = False
 
@@ -282,42 +487,9 @@ class BusConsumer:
             raise payload
         return payload
 
-    async def _consume_queue(self, channel: Channel, queue_name: str) -> str:
-        response = await channel.basic_consume(
-            self._on_message, queue_name, exclusive=True
-        )
-        if response['consumer_tag'] is None:
-            raise BusConnectionError
-        return response['consumer_tag']
-
-    async def _create_tenant_exchange(self, channel: Channel, exchange: str) -> str:
-        tenant_uuid = self._user.tenant_uuid
-        tenant_exchange = self._generate_name(f'tenant-{tenant_uuid}')
-
-        await channel.exchange(
-            tenant_exchange, 'headers', durable=False, auto_delete=True
-        )
-
-        await channel.exchange_bind(
-            tenant_exchange,
-            exchange,
-            '',
-            arguments={'origin_uuid': self._origin_uuid, 'tenant_uuid': tenant_uuid},
-        )
-
-        return tenant_exchange
-
-    async def _create_queue(self, channel: Channel, prefetch: int = 1) -> str:
-        queue_name = self._generate_name(f'user-{self._user.uuid}', token_hex(3))
-
-        await channel.basic_qos(prefetch_count=prefetch, connection_global=False)
-
-        response = await channel.queue(
-            queue_name, durable=False, auto_delete=True, exclusive=True
-        )
-        if response['queue'] is None:
-            raise BusConnectionError
-        return response['queue']
+    @property
+    def _filters_events(self) -> bool:
+        return self._tenant_uuid is not None
 
     def _decode_content(self, content: bytes, properties: Properties) -> BusMessage:
         event = _parse_event(content, properties)
@@ -328,15 +500,11 @@ class BusConsumer:
             )
         return event
 
-    def _admin_binding(self, event_name: str) -> dict:
+    def _admin_binding(self, event_name: str) -> dict[str, Any]:
         binding = {'origin_uuid': self._origin_uuid}
         if event_name != '*':
             binding['name'] = event_name
         return binding
-
-    def _user_bindings(self) -> list[dict]:
-        # users don't need origin_uuid because the tenant exchange takes care of it
-        return [{f'user_uuid:{self._user.uuid}': True}, {'user_uuid:*': True}]
 
     def _is_subscribed(self, event_name: str) -> bool:
         return (
@@ -347,6 +515,12 @@ class BusConsumer:
 
     def _has_access(self, acl: str | None) -> bool:
         return self._access.matches_required_access(acl)
+
+    def accepts(self, event: BusMessage) -> bool:
+        return self._is_subscribed(event.name) and self._has_access(event.acl)
+
+    def deliver(self, event: BusMessage) -> None:
+        self._queue.put_nowait(event)
 
     async def _on_message(
         self,
@@ -392,59 +566,79 @@ class BusConsumer:
 
     async def _open(self) -> None:
         channel = self._channel = await self._connection.get_channel(wait=False)
-        exchange = self._exchange_name
 
-        if not self._user.is_master_tenant():
-            exchange = await self._create_tenant_exchange(channel, self._exchange_name)
+        if self._tenant_uuid is not None:
+            exchange = await self._connection.tenant_events.subscribe(
+                self._tenant_uuid, self
+            )
+        elif self._user.is_master_tenant():
+            exchange = self._exchange_name
+        else:
+            exchange = await _declare_tenant_exchange(
+                channel, self._exchange_name, self._user.tenant_uuid, self._origin_uuid
+            )
         self._bound_exchange = exchange
 
-        self._amqp_queue = await self._create_queue(channel, self._prefetch)
-        self._consumer_tag = await self._consume_queue(channel, self._amqp_queue)
+        queue = self._generate_name(f'user-{self._user.uuid}', token_hex(3))
+        self._amqp_queue = await _declare_exclusive_queue(
+            channel, queue, self._prefetch
+        )
+        self._consumer_tag = await _consume(channel, self._on_message, self._amqp_queue)
 
     async def _release(self) -> None:
         try:
-            if self._channel is not None and self._channel.is_open:
-                if self._consumer_tag is not None:
-                    await self._channel.basic_cancel(self._consumer_tag)
-                await _close_quietly(self._channel)
-        except (AmqpClosedConnection, ChannelClosed) as exc:
-            logger.debug('error while cancelling consumer: %s', exc)
+            # free this channel before the tenant unbinding opens one
+            await self._close_channel()
+            if self._tenant_uuid is not None:
+                await self._connection.tenant_events.unsubscribe(
+                    self._tenant_uuid, self
+                )
         finally:
             self._connection.remove_consumer(self)
 
+    async def _close_channel(self) -> None:
+        if self._channel is None or not self._channel.is_open:
+            return
+        try:
+            if self._consumer_tag is not None:
+                await self._channel.basic_cancel(self._consumer_tag)
+        except (AmqpClosedConnection, ChannelClosed) as exc:
+            logger.debug('error while cancelling consumer: %s', exc)
+        await _close_quietly(self._channel)
+
     async def bind(self, event_name: str) -> None:
         if not self._filters_events:
-            await self._channel.queue_bind(
-                self._amqp_queue,
-                self._bound_exchange,
-                '',
-                arguments=self._admin_binding(event_name),
-            )
+            await self._queue_bind(self._admin_binding(event_name))
             return
 
         self._event_names.add(event_name)
         if self._user_bound:
             return
-        for binding in self._user_bindings():
-            await self._channel.queue_bind(
-                self._amqp_queue, self._bound_exchange, '', arguments=binding
-            )
+        await self._queue_bind(_user_binding(self._user.uuid))
         self._user_bound = True
 
     async def connection_lost(self) -> None:
+        if self._lost:
+            return
+        self._lost = True
         self._queue.put_nowait(BusConnectionLostError())
 
     async def unbind(self, event_name: str) -> None:
         if not self._filters_events:
-            await self._channel.queue_unbind(
-                self._amqp_queue,
-                self._bound_exchange,
-                '',
-                arguments=self._admin_binding(event_name),
-            )
+            await self._queue_unbind(self._admin_binding(event_name))
             return
 
         self._event_names.discard(event_name)
+
+    async def _queue_bind(self, arguments: dict[str, Any]) -> None:
+        await self._channel.queue_bind(
+            self._amqp_queue, self._bound_exchange, '', arguments=arguments
+        )
+
+    async def _queue_unbind(self, arguments: dict[str, Any]) -> None:
+        await self._channel.queue_unbind(
+            self._amqp_queue, self._bound_exchange, '', arguments=arguments
+        )
 
     def get_token(self) -> dict[str, str]:
         return {
@@ -514,7 +708,7 @@ class BusService:
         )
 
         self._config = config
-        self._connection_pool = _BusConnectionPool(url, poolsize)
+        self._connection_pool = _BusConnectionPool(url, poolsize, config)
 
     async def __aenter__(self):
         await self._connection_pool.start()

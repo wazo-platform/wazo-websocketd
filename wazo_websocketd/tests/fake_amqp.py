@@ -15,6 +15,7 @@ from aioamqp.exceptions import ChannelClosed
 from aioamqp.properties import Properties
 
 Callback = Callable[['FakeChannel', bytes, Envelope, Properties], Awaitable[None]]
+CancellationCallback = Callable[['FakeChannel', str], Awaitable[None]]
 Headers = dict[str, Any]
 
 
@@ -30,6 +31,8 @@ class FakeBroker:
         self.channels: list[FakeChannel] = []
         self._consumers: dict[str, tuple[FakeChannel, Callback]] = {}
         self._failures: Counter[str] = Counter()
+        self._errors: dict[str, type[Exception]] = {}
+        self._gates: dict[str, asyncio.Event] = {}
         self._tags = count(1)
 
     async def channel(self) -> FakeChannel:
@@ -37,11 +40,29 @@ class FakeBroker:
         self.channels.append(channel)
         return channel
 
-    def fail(self, operation: str, times: int = 1) -> None:
+    def fail(
+        self,
+        operation: str,
+        times: int = 1,
+        error: type[Exception] = ChannelClosed,
+    ) -> None:
         self._failures[operation] += times
+        self._errors[operation] = error
+
+    def hold(self, operation: str) -> asyncio.Event:
+        gate = self._gates[operation] = asyncio.Event()
+        return gate
 
     def bindings(self, queue: str) -> list[Headers]:
         return [args for name, _, args in self.queue_bindings if name == queue]
+
+    def consuming_channel(self, queue: str) -> FakeChannel:
+        return self._consumers[queue][0]
+
+    async def cancel_consumer(self, queue: str) -> None:
+        channel, _ = self._consumers.pop(queue)
+        for callback in channel.cancellation_callbacks:
+            await callback(channel, f'ctag-{queue}')
 
     def queues_like(self, prefix: str) -> list[str]:
         return sorted(queue for queue in self.queues if queue.startswith(prefix))
@@ -75,7 +96,7 @@ class FakeBroker:
         if self._failures[operation]:
             self._failures[operation] -= 1
             channel.kill()
-            raise ChannelClosed(404, f'{operation} failed')
+            raise self._errors[operation](404, f'{operation} failed')
 
     def _drop_queue(self, queue: str) -> None:
         self.queues.discard(queue)
@@ -88,6 +109,7 @@ class FakeChannel:
         self._broker = broker
         self._owned_queues: set[str] = set()
         self.close_event = asyncio.Event()
+        self.cancellation_callbacks: list[CancellationCallback] = []
 
     @property
     def is_open(self) -> bool:
@@ -111,6 +133,8 @@ class FakeChannel:
     async def queue_bind(
         self, queue: str, exchange: str, routing_key: str, arguments: Headers
     ) -> None:
+        if gate := self._broker._gates.get('queue_bind'):
+            await gate.wait()
         self._broker._check(self, 'queue_bind')
         self._broker.queue_bindings.append((queue, exchange, arguments))
 
@@ -131,6 +155,9 @@ class FakeChannel:
         self._broker._check(self, 'basic_consume')
         self._broker._consumers[queue] = (self, callback)
         return {'consumer_tag': f'ctag-{queue}'}
+
+    def add_cancellation_callback(self, callback: CancellationCallback) -> None:
+        self.cancellation_callbacks.append(callback)
 
     async def basic_cancel(self, consumer_tag: str) -> None:
         self._broker._check(self, 'basic_cancel')
