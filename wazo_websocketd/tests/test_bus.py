@@ -11,7 +11,7 @@ from unittest.mock import Mock, sentinel
 from uuid import uuid4
 
 import pytest
-from aioamqp.exceptions import AmqpClosedConnection
+from aioamqp.exceptions import AmqpClosedConnection, ChannelClosed
 from xivo.auth_verifier import AccessCheck
 
 from ..bus import BusConsumer, BusMessage, Encoder, _BusConnection
@@ -324,6 +324,25 @@ class TestUserSession:
 
         assert _received(user) == []
 
+    async def test_subscribes_to_nothing_when_its_binding_fails(self, broker, user):
+        broker.fail('queue_bind')
+
+        with pytest.raises(ChannelClosed):
+            await user.bind('foo')
+
+        assert not user.accepts(BusMessage('foo', {}, 'some.acl', {}, '{}'))
+
+    async def test_receives_once_an_event_for_its_bound_user_after_a_token_switch(
+        self, broker, user
+    ):
+        await user.bind('foo')
+        bound_uuid = _uuid(user)
+        user.set_token(_token(purpose='user', tenant_uuid=_tenant(user)))
+
+        await _publish(broker, user, 'foo', to=(bound_uuid, '*'))
+
+        assert _received(user) == ['foo']
+
     async def test_keeps_filtering_when_its_token_is_renewed_as_admin(
         self, broker, user
     ):
@@ -430,6 +449,19 @@ class TestTenantEvents:
         await alice_leaving
         await (await bob_starting).__aexit__(None, None, None)
         assert websocket.received == []
+
+    async def test_an_event_for_a_user_and_its_tenant_reaches_it_once(
+        self, broker, connection
+    ):
+        tenant = str(uuid4())
+        async with _user(connection, tenant) as alice, _user(connection, tenant) as bob:
+            await alice.bind('foo')
+            await bob.bind('foo')
+
+            await _publish(broker, alice, 'foo', to=(_uuid(alice), '*'))
+
+            assert _received(alice) == ['foo']
+            assert _received(bob) == ['foo']
 
     async def test_a_tenant_event_is_filtered_per_session(self, broker, connection):
         tenant = str(uuid4())
@@ -725,15 +757,16 @@ async def _publish(
     consumer: BusConsumer,
     name: str,
     *,
-    to: str | None = None,
+    to: str | tuple[str, ...] | None = None,
     acl: Any = 'some.acl',
 ) -> None:
+    recipients = (to,) if isinstance(to, str) else to or (_uuid(consumer),)
     await broker.publish(
         CONFIG['bus']['exchange_name'],
         {'name': name, 'required_acl': acl},
         origin_uuid=ORIGIN_UUID,
         tenant_uuid=_tenant(consumer),
-        **{f'user_uuid:{to or _uuid(consumer)}': True},
+        **{f'user_uuid:{recipient}': True for recipient in recipients},
     )
 
 

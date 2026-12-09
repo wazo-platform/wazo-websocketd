@@ -295,7 +295,8 @@ class _TenantEvents:
             return
         websockets: defaultdict[Encoder, list[Any]] = defaultdict(list)
         for consumer in self._subscribers[tenant_uuid]:
-            if not consumer.accepts(event):
+            # an event addressed to the user also reached its own queue
+            if consumer.is_addressed(event) or not consumer.accepts(event):
                 continue
             target = consumer.broadcast_target()
             if target is None:
@@ -488,7 +489,7 @@ class BusConsumer:
             None if self._user.is_admin() else self._user.tenant_uuid
         )
         self._event_names: set[str] = set()
-        self._user_bound: bool = False
+        self._user_header: str | None = None
         self._websocket: tuple[Any, Encoder] | None = None
 
     async def __aenter__(self):
@@ -538,6 +539,12 @@ class BusConsumer:
 
     def accepts(self, event: BusMessage) -> bool:
         return self._is_subscribed(event.name) and self._has_access(event.acl)
+
+    def is_addressed(self, event: BusMessage) -> bool:
+        return (
+            self._user_header is not None
+            and event.headers.get(self._user_header) is True
+        )
 
     @property
     def websocket(self) -> tuple[Any, Encoder] | None:
@@ -650,11 +657,11 @@ class BusConsumer:
             await self._queue_bind(self._admin_binding(event_name))
             return
 
+        if self._user_header is None:
+            user_uuid = self._user.uuid
+            await self._queue_bind(_user_binding(user_uuid))
+            self._user_header = _user_header(user_uuid)
         self._event_names.add(event_name)
-        if self._user_bound:
-            return
-        await self._queue_bind(_user_binding(self._user.uuid))
-        self._user_bound = True
 
     async def connection_lost(self) -> None:
         if self._lost:
