@@ -12,7 +12,6 @@ from uuid import uuid4
 
 import pytest
 from aioamqp.exceptions import AmqpClosedConnection, ChannelClosed
-from xivo.auth_verifier import AccessCheck
 
 from ..bus import BusConsumer, BusMessage, Encoder, _BusConnection
 from ..config import _DEFAULT_CONFIG
@@ -192,7 +191,6 @@ class TestBusDecoding:
 class TestBusDispatching:
     def setup_method(self):
         self.consumer = _consumer()
-        self.consumer._access = Mock(AccessCheck)
 
     async def test_a_lost_connection_is_raised_to_whoever_is_consuming(self):
         await self.consumer.connection_lost()
@@ -323,6 +321,18 @@ class TestUserSession:
         await _publish(broker, user, 'foo', to=str(uuid4()))
 
         assert _received(user) == []
+
+    async def test_applies_the_acl_of_its_renewed_token(self, broker, user):
+        await user.bind('foo')
+        await _publish(broker, user, 'foo', to='*')
+        token = _token(purpose='user', uuid=_uuid(user), tenant_uuid=_tenant(user))
+        token['acl'] = ['other.acl']
+        user.set_token(token)
+
+        await _publish(broker, user, 'foo', to='*')
+        await _publish(broker, user, 'foo')
+
+        assert _received(user) == ['foo']
 
     async def test_subscribes_to_nothing_when_its_binding_fails(self, broker, user):
         broker.fail('queue_bind')

@@ -8,6 +8,7 @@ import json
 import logging
 from collections import defaultdict
 from collections.abc import Callable, Iterable
+from functools import lru_cache
 from itertools import chain, cycle, repeat
 from multiprocessing import Value
 from secrets import token_hex
@@ -534,9 +535,6 @@ class BusConsumer:
             or event_name in self._event_names
         )
 
-    def _has_access(self, acl: str | None) -> bool:
-        return self._access.matches_required_access(acl)
-
     def accepts(self, event: BusMessage) -> bool:
         return self._is_subscribed(event.name) and self._has_access(event.acl)
 
@@ -700,7 +698,10 @@ class BusConsumer:
 
     def _use_token(self, token: TokenDict) -> None:
         self._user = user = _UserHelper.from_token(token)
-        self._access = AccessCheck(user.uuid, user.session_uuid, user.acl)
+        access = AccessCheck(user.uuid, user.session_uuid, user.acl)
+        self._has_access: Callable[[str | None], bool] = lru_cache(maxsize=256)(
+            access.matches_required_access
+        )
 
     @staticmethod
     def _generate_name(*parts: str) -> str:
