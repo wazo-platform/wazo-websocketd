@@ -108,6 +108,16 @@ class TestBus(IntegrationTest):
             await self.bus_client.publish(event, user_uuid='*')
             self.assertEqual(event, await self.websocketd_client.recv_msg())
 
+    async def test_user_dont_receive_tenant_events_not_subscribed(self):
+        event = {'name': 'foo', 'required_acl': 'event.foo'}
+        other = {'name': 'bar', 'required_acl': 'event.foo'}
+        sentinel = {**event, 'sentinel': True}
+
+        async with self._connect(event):
+            await self.bus_client.publish(other, user_uuid='*')
+            await self.bus_client.publish(sentinel, user_uuid='*')
+            self.assertEqual(await self.websocketd_client.recv_msg(), sentinel)
+
     async def test_user_dont_receive_event_for_other_users(self):
         event = {'name': 'foo', 'required_acl': 'event.foo'}
 

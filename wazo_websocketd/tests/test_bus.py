@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from datetime import datetime
+from typing import Any
 from unittest.mock import Mock, sentinel
 from uuid import uuid4
 
@@ -14,6 +16,7 @@ from xivo.auth_verifier import AccessCheck
 from ..bus import BusConsumer, BusMessage, _BusConnection
 from ..config import _DEFAULT_CONFIG
 from ..exception import (
+    AuthenticationError,
     BusConnectionError,
     BusConnectionLostError,
     EventPermissionError,
@@ -22,7 +25,7 @@ from ..exception import (
 from .fake_amqp import FakeBroker
 
 ORIGIN_UUID = 'origin-uuid'
-CONFIG = dict(_DEFAULT_CONFIG, uuid=ORIGIN_UUID)
+CONFIG: dict = dict(_DEFAULT_CONFIG, uuid=ORIGIN_UUID)
 
 
 def _token(**metadata):
@@ -107,6 +110,16 @@ class TestBusDecoding:
                 id='name is not a string',
             ),
             pytest.param(
+                b'{"name": ["foo"]}',
+                {'required_acl': 'some.acl'},
+                id='name in body is not a string',
+            ),
+            pytest.param(
+                b'{}',
+                {'name': ['foo'], 'required_acl': 'some.acl'},
+                id='name in headers is not a string',
+            ),
+            pytest.param(
                 b'{}', {'name': 'foo', 'required_acl': 2}, id='acl is not a string'
             ),
             pytest.param(
@@ -164,19 +177,6 @@ class TestBusDispatching:
 
 
 class TestBusBindings:
-    def test_a_user_binds_to_its_own_events_and_to_the_broadcasts(self):
-        user_uuid = str(uuid4())
-        consumer = _consumer(purpose='user', admin=False, uuid=user_uuid)
-
-        assert consumer._generate_bindings('some_event') == [
-            {'name': 'some_event', f'user_uuid:{user_uuid}': True},
-            {'name': 'some_event', 'user_uuid:*': True},
-        ]
-        assert consumer._generate_bindings('*') == [
-            {f'user_uuid:{user_uuid}': True},
-            {'user_uuid:*': True},
-        ]
-
     @pytest.mark.parametrize(
         'metadata',
         [
@@ -189,10 +189,11 @@ class TestBusBindings:
         origin_uuid = Mock()
         consumer = _consumer(origin_uuid=origin_uuid, **metadata)
 
-        assert consumer._generate_bindings('some_event') == [
-            {'name': 'some_event', 'origin_uuid': origin_uuid},
-        ]
-        assert consumer._generate_bindings('*') == [{'origin_uuid': origin_uuid}]
+        assert consumer._admin_binding('some_event') == {
+            'name': 'some_event',
+            'origin_uuid': origin_uuid,
+        }
+        assert consumer._admin_binding('*') == {'origin_uuid': origin_uuid}
 
 
 class TestBusConnection:
@@ -230,6 +231,123 @@ class TestBusConsumerLifecycle:
         assert not any(channel.is_open for channel in broker.channels)
 
 
-async def _settle():
+class TestUserSession:
+    @pytest.fixture
+    async def user(self, connection: _BusConnection) -> AsyncIterator[BusConsumer]:
+        consumer = connection.spawn_consumer(CONFIG, _token(purpose='user'))
+        async with consumer:
+            yield consumer
+
+    async def test_binds_its_queue_once_whatever_it_subscribes_to(self, broker, user):
+        await user.bind('foo')
+        await user.bind('bar')
+        await user.bind('*')
+
+        [queue] = broker.queues_like('wazo-websocketd.user-')
+        assert broker.bindings(queue) == [
+            {f'user_uuid:{_uuid(user)}': True},
+            {'user_uuid:*': True},
+        ]
+
+    async def test_receives_only_subscribed_events(self, broker, user):
+        await user.bind('foo')
+
+        await _publish(broker, user, 'foo')
+        await _publish(broker, user, 'bar')
+        await _publish(broker, user, 'foo', to='*')
+        await _publish(broker, user, 'bar', to='*')
+
+        assert _received(user) == ['foo', 'foo']
+
+    async def test_receives_every_event_when_subscribed_to_all(self, broker, user):
+        await user.bind('*')
+
+        await _publish(broker, user, 'foo')
+        await _publish(broker, user, 'bar', to='*')
+
+        assert _received(user) == ['foo', 'bar']
+
+    async def test_stops_receiving_unsubscribed_events(self, broker, user):
+        await user.bind('foo')
+        await user.bind('bar')
+        await user.unbind('foo')
+
+        await _publish(broker, user, 'foo')
+        await _publish(broker, user, 'bar')
+
+        assert _received(user) == ['bar']
+
+    async def test_does_not_receive_events_for_other_users(self, broker, user):
+        await user.bind('*')
+
+        await _publish(broker, user, 'foo', to=str(uuid4()))
+
+        assert _received(user) == []
+
+    async def test_keeps_filtering_when_its_token_is_renewed_as_admin(
+        self, broker, user
+    ):
+        await user.bind('foo')
+        user.set_token(_token(uuid=_uuid(user), tenant_uuid=_tenant(user), admin=True))
+
+        await _publish(broker, user, 'bar')
+
+        assert _received(user) == []
+
+
+class TestAdminSession:
+    async def test_receives_subscribed_events_of_every_user(self, broker, connection):
+        admin = connection.spawn_consumer(CONFIG, _token(purpose='user', admin=True))
+        async with admin:
+            await admin.bind('foo')
+            await admin.bind('bar')
+            await admin.unbind('foo')
+
+            await _publish(broker, admin, 'foo', to=str(uuid4()))
+            await _publish(broker, admin, 'bar', to=str(uuid4()))
+            await _publish(broker, admin, 'baz', to='*')
+
+            assert _received(admin) == ['bar']
+
+    async def test_refuses_a_renewed_token_without_admin_rights(self, connection):
+        admin = connection.spawn_consumer(CONFIG, _token(purpose='user', admin=True))
+        async with admin:
+            with pytest.raises(AuthenticationError):
+                admin.set_token(_token(purpose='user', tenant_uuid=_tenant(admin)))
+
+
+async def _settle() -> None:
     for _ in range(5):
         await asyncio.sleep(0)
+
+
+def _uuid(consumer: BusConsumer) -> str:
+    return consumer._user.uuid
+
+
+def _tenant(consumer: BusConsumer) -> str:
+    return consumer._user.tenant_uuid
+
+
+async def _publish(
+    broker: FakeBroker,
+    consumer: BusConsumer,
+    name: str,
+    *,
+    to: str | None = None,
+    acl: Any = 'some.acl',
+) -> None:
+    await broker.publish(
+        CONFIG['bus']['exchange_name'],
+        {'name': name, 'required_acl': acl},
+        origin_uuid=ORIGIN_UUID,
+        tenant_uuid=_tenant(consumer),
+        **{f'user_uuid:{to or _uuid(consumer)}': True},
+    )
+
+
+def _received(consumer):
+    events = []
+    while not consumer._queue.empty():
+        events.append(consumer._queue.get_nowait().name)
+    return events

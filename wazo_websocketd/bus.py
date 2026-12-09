@@ -22,6 +22,7 @@ from xivo.auth_verifier import AccessCheck
 
 from .auth import MasterTenantProxy
 from .exception import (
+    AuthenticationError,
     BusConnectionError,
     BusConnectionLostError,
     EventPermissionError,
@@ -251,7 +252,7 @@ class _BusConnectionPool:
 
 class BusConsumer:
     def __init__(self, connection: _BusConnection, config: dict, token: TokenDict):
-        self.set_token(token)
+        self._use_token(token)
         self._amqp_queue: str | None = None
         self._bound_exchange: str | None = None
         self._channel: Channel = None
@@ -261,6 +262,9 @@ class BusConsumer:
         self._prefetch: int = config['bus']['consumer_prefetch']
         self._origin_uuid: str = config['uuid']
         self._queue: asyncio.Queue = asyncio.Queue()
+        self._filters_events: bool = not self._user.is_admin()
+        self._event_names: set[str] = set()
+        self._user_bound: bool = False
 
     async def __aenter__(self):
         await self._start_consuming()
@@ -324,20 +328,22 @@ class BusConsumer:
             )
         return event
 
-    def _generate_bindings(self, event_name: str) -> list[dict]:
-        binding = {}
+    def _admin_binding(self, event_name: str) -> dict:
+        binding = {'origin_uuid': self._origin_uuid}
         if event_name != '*':
             binding['name'] = event_name
+        return binding
 
-        if self._user.is_admin():
-            binding['origin_uuid'] = self._origin_uuid
-            return [binding]
+    def _user_bindings(self) -> list[dict]:
+        # users don't need origin_uuid because the tenant exchange takes care of it
+        return [{f'user_uuid:{self._user.uuid}': True}, {'user_uuid:*': True}]
 
-        # note: users don't need origin_uuid because the tenant exchange takes care of it
-        return [
-            binding | {f'user_uuid:{self._user.uuid}': True},
-            binding | {'user_uuid:*': True},
-        ]
+    def _is_subscribed(self, event_name: str) -> bool:
+        return (
+            not self._filters_events
+            or '*' in self._event_names
+            or event_name in self._event_names
+        )
 
     def _has_access(self, acl: str | None) -> bool:
         return self._access.matches_required_access(acl)
@@ -350,15 +356,23 @@ class BusConsumer:
         properties: Properties,
     ) -> None:
         try:
+            self._handle_message(content, properties)
+        finally:
+            await channel.basic_client_ack(envelope.delivery_tag, multiple=True)
+
+    def _handle_message(self, content: bytes, properties: Properties) -> None:
+        name = (properties.headers or {}).get('name')
+        if isinstance(name, str) and not self._is_subscribed(name):
+            return
+        try:
             event = self._decode_content(content, properties)
         except InvalidEvent as exc:
             logger.error('error during message decoding (reason: %s)', exc)
         except EventPermissionError as exc:
             logger.debug('discarding event (reason: %s)', exc)
         else:
-            self._queue.put_nowait(event)
-        finally:
-            await channel.basic_client_ack(envelope.delivery_tag, multiple=True)
+            if self._is_subscribed(event.name):
+                self._queue.put_nowait(event)
 
     async def _start_consuming(self) -> None:
         try:
@@ -399,19 +413,38 @@ class BusConsumer:
             self._connection.remove_consumer(self)
 
     async def bind(self, event_name: str) -> None:
-        for binding in self._generate_bindings(event_name):
+        if not self._filters_events:
+            await self._channel.queue_bind(
+                self._amqp_queue,
+                self._bound_exchange,
+                '',
+                arguments=self._admin_binding(event_name),
+            )
+            return
+
+        self._event_names.add(event_name)
+        if self._user_bound:
+            return
+        for binding in self._user_bindings():
             await self._channel.queue_bind(
                 self._amqp_queue, self._bound_exchange, '', arguments=binding
             )
+        self._user_bound = True
 
     async def connection_lost(self) -> None:
         self._queue.put_nowait(BusConnectionLostError())
 
     async def unbind(self, event_name: str) -> None:
-        for binding in self._generate_bindings(event_name):
+        if not self._filters_events:
             await self._channel.queue_unbind(
-                self._amqp_queue, self._bound_exchange, '', arguments=binding
+                self._amqp_queue,
+                self._bound_exchange,
+                '',
+                arguments=self._admin_binding(event_name),
             )
+            return
+
+        self._event_names.discard(event_name)
 
     def get_token(self) -> dict[str, str]:
         return {
@@ -419,7 +452,13 @@ class BusConsumer:
             'utc_expires_at': self._user.token_utc_expires_at,
         }
 
-    def set_token(self, token: TokenDict):
+    def set_token(self, token: TokenDict) -> None:
+        # admin sessions bind every user's events: a demoted token must reconnect
+        if not self._filters_events and not _UserHelper.from_token(token).is_admin():
+            raise AuthenticationError('token renewed without admin rights')
+        self._use_token(token)
+
+    def _use_token(self, token: TokenDict) -> None:
         self._user = user = _UserHelper.from_token(token)
         self._access = AccessCheck(user.uuid, user.session_uuid, user.acl)
 
@@ -450,6 +489,10 @@ def _parse_event(content: bytes, properties: Properties) -> BusMessage:
     event_name = headers.get('name') or message.get('name')
     if not event_name:
         raise InvalidEvent('event is missing `name` field')
+    if not isinstance(event_name, str):
+        raise InvalidEvent(
+            f'event name is not a string (type: {type(event_name).__name__})'
+        )
 
     if 'required_acl' not in headers:
         raise EventPermissionError(f'event `{event_name}` doesn\'t contain ACLs`')
