@@ -12,6 +12,8 @@ from uuid import uuid4
 
 import pytest
 from aioamqp.exceptions import AmqpClosedConnection, ChannelClosed
+from aioamqp.properties import Properties
+from wazo_auth_client.types import TokenDict
 
 from ..bus import BusConsumer, BusMessage, Encoder, _BusConnection
 from ..config import _DEFAULT_CONFIG
@@ -28,7 +30,7 @@ ORIGIN_UUID = 'origin-uuid'
 CONFIG: dict[str, Any] = dict(_DEFAULT_CONFIG, uuid=ORIGIN_UUID)
 
 
-def _token(**metadata: Any) -> Any:
+def _token(**metadata: Any) -> TokenDict:
     now = f'{datetime.now()}'
     return {
         'token': f'{uuid4()}',
@@ -58,7 +60,7 @@ def _consumer(origin_uuid: Any = None, **metadata: Any) -> BusConsumer:
     return BusConsumer(Mock(), config, _token(**metadata))
 
 
-def _properties(**headers: Any) -> Any:
+def _properties(**headers: Any) -> Properties:
     return Mock(headers=headers)
 
 
@@ -806,7 +808,7 @@ async def _publish(
     name: str,
     *,
     to: str | tuple[str, ...] | None = None,
-    acl: Any = 'some.acl',
+    acl: object = 'some.acl',
     named: bool = True,
 ) -> None:
     recipients = (to,) if isinstance(to, str) else to or (_uuid(consumer),)
