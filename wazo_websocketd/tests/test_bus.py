@@ -297,6 +297,24 @@ class TestUserSession:
 
         assert _received(user) == ['foo', 'foo']
 
+    async def test_ignores_events_without_a_name_header(self, broker, user):
+        await user.bind('foo')
+
+        await _publish(broker, user, 'foo', named=False)
+        await _publish(broker, user, 'foo', to='*', named=False)
+
+        assert _received(user) == []
+
+    async def test_receives_events_without_a_name_header_when_subscribed_to_all(
+        self, broker, user
+    ):
+        await user.bind('*')
+
+        await _publish(broker, user, 'foo', named=False)
+        await _publish(broker, user, 'foo', to='*', named=False)
+
+        assert _received(user) == ['foo', 'foo']
+
     async def test_receives_every_event_when_subscribed_to_all(self, broker, user):
         await user.bind('*')
 
@@ -789,11 +807,13 @@ async def _publish(
     *,
     to: str | tuple[str, ...] | None = None,
     acl: Any = 'some.acl',
+    named: bool = True,
 ) -> None:
     recipients = (to,) if isinstance(to, str) else to or (_uuid(consumer),)
     await broker.publish(
         CONFIG['bus']['exchange_name'],
         {'name': name, 'required_acl': acl},
+        named=named,
         origin_uuid=ORIGIN_UUID,
         tenant_uuid=_tenant(consumer),
         **{f'user_uuid:{recipient}': True for recipient in recipients},

@@ -67,8 +67,11 @@ class FakeBroker:
     def queues_like(self, prefix: str) -> list[str]:
         return sorted(queue for queue in self.queues if queue.startswith(prefix))
 
-    async def publish(self, exchange: str, event: Headers, **headers: Any) -> None:
-        headers = {'name': event['name'], **headers}
+    async def publish(
+        self, exchange: str, event: Headers, *, named: bool = True, **headers: Any
+    ) -> None:
+        if named:
+            headers = {'name': event['name'], **headers}
         if 'required_acl' in event:
             headers['required_acl'] = event['required_acl']
         body = json.dumps(event).encode('utf-8')

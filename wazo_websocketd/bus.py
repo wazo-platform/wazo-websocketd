@@ -528,7 +528,7 @@ class BusConsumer:
             binding['name'] = event_name
         return binding
 
-    def _is_subscribed(self, event_name: str) -> bool:
+    def _is_subscribed(self, event_name: str | None) -> bool:
         return (
             not self._filters_events
             or '*' in self._event_names
@@ -536,7 +536,9 @@ class BusConsumer:
         )
 
     def accepts(self, event: BusMessage) -> bool:
-        return self._is_subscribed(event.name) and self._has_access(event.acl)
+        return self._is_subscribed(_name_header(event.headers)) and self._has_access(
+            event.acl
+        )
 
     def is_addressed(self, event: BusMessage) -> bool:
         return (
@@ -578,8 +580,7 @@ class BusConsumer:
             await channel.basic_client_ack(envelope.delivery_tag, multiple=True)
 
     def _handle_message(self, content: bytes, properties: Properties) -> None:
-        name = (properties.headers or {}).get('name')
-        if isinstance(name, str) and not self._is_subscribed(name):
+        if not self._is_subscribed(_name_header(properties.headers or {})):
             return
         try:
             event = self._decode_content(content, properties)
@@ -588,8 +589,7 @@ class BusConsumer:
         except EventPermissionError as exc:
             logger.debug('discarding event (reason: %s)', exc)
         else:
-            if self._is_subscribed(event.name):
-                self.deliver(event)
+            self.deliver(event)
 
     async def _start_consuming(self) -> None:
         try:
@@ -716,6 +716,11 @@ class BusMessage(NamedTuple):
     acl: str | None
     content: dict
     raw: str
+
+
+def _name_header(headers: dict[str, Any]) -> str | None:
+    name = headers.get('name')
+    return name if isinstance(name, str) else None
 
 
 def _parse_event(content: bytes, properties: Properties) -> BusMessage:
