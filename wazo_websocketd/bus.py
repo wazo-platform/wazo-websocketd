@@ -121,7 +121,7 @@ class _UserHelper:
         return self.tenant_uuid == MasterTenantProxy.get_master_tenant()
 
     @classmethod
-    def from_token(cls, token: TokenDict):
+    def from_token(cls, token: TokenDict) -> _UserHelper:
         if 'metadata' not in token:
             raise InvalidTokenError('Malformed token received, missing token details')
         return cls(token)
@@ -493,14 +493,14 @@ class BusConsumer:
         self._user_header: str | None = None
         self._websocket: tuple[Any, Encoder] | None = None
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> BusConsumer:
         await self._start_consuming()
         return self
 
-    async def __aexit__(self, *args):
+    async def __aexit__(self, *args: object) -> None:
         await self._release()
 
-    def __aiter__(self):
+    def __aiter__(self) -> BusConsumer:
         return self
 
     async def __anext__(self) -> BusMessage:

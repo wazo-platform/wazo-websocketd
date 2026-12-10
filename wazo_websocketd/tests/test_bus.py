@@ -25,10 +25,10 @@ from ..exception import (
 from .fake_amqp import FakeBroker
 
 ORIGIN_UUID = 'origin-uuid'
-CONFIG: dict = dict(_DEFAULT_CONFIG, uuid=ORIGIN_UUID)
+CONFIG: dict[str, Any] = dict(_DEFAULT_CONFIG, uuid=ORIGIN_UUID)
 
 
-def _token(**metadata):
+def _token(**metadata: Any) -> Any:
     now = f'{datetime.now()}'
     return {
         'token': f'{uuid4()}',
@@ -53,12 +53,12 @@ def _token(**metadata):
     }
 
 
-def _consumer(origin_uuid=None, **metadata):
+def _consumer(origin_uuid: Any = None, **metadata: Any) -> BusConsumer:
     config = dict(_DEFAULT_CONFIG, uuid=origin_uuid or Mock())
     return BusConsumer(Mock(), config, _token(**metadata))
 
 
-def _properties(**headers):
+def _properties(**headers: Any) -> Any:
     return Mock(headers=headers)
 
 
