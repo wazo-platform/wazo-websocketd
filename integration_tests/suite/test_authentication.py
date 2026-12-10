@@ -4,6 +4,7 @@
 import asyncio
 import time
 
+import pytest
 import websockets
 
 from .helpers.base import (
@@ -124,6 +125,18 @@ class TestTokenExpiration(IntegrationTest):
         self.websocketd_client.timeout = self._TIMEOUT
         await self.websocketd_client.wait_for_close(CLOSE_CODE_AUTH_EXPIRED)
         self.auth_client.revoke_token(token)
+
+    async def test_token_renew_without_admin_rights_closes_an_admin_session(self):
+        admin_token = self.auth_client.token(admin=True)
+        user_token = self.auth_client.token()
+        with admin_token as token, user_token as new_token:
+            await self.websocketd_client.connect_and_wait_for_init(token, version=2)
+            await self.websocketd_client.op_start()
+
+            with pytest.raises(websockets.ConnectionClosed) as closed:
+                await self.websocketd_client.op_token(new_token)
+
+            assert closed.value.code == CLOSE_CODE_AUTH_FAILED
 
     async def test_token_renew_invalid(self):
         with self.auth_client.token() as token:

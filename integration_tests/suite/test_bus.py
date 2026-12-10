@@ -1,8 +1,13 @@
 # Copyright 2016-2026 The Wazo Authors  (see the AUTHORS file)
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import asyncio
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from uuid import uuid4
+from typing import Any
+from uuid import UUID, uuid4
+
+from wazo_test_helpers import until
 
 from .helpers.base import IntegrationTest, use_asset
 from .helpers.constants import (
@@ -12,6 +17,7 @@ from .helpers.constants import (
     USER1_UUID,
     USER2_UUID,
 )
+from .helpers.websocketd import WebSocketdClient
 
 
 @use_asset('base')
@@ -107,6 +113,67 @@ class TestBus(IntegrationTest):
 
             await self.bus_client.publish(event, user_uuid='*')
             self.assertEqual(event, await self.websocketd_client.recv_msg())
+
+    async def test_user_dont_receive_tenant_events_not_subscribed(self):
+        event = {'name': 'foo', 'required_acl': 'event.foo'}
+        other = {'name': 'bar', 'required_acl': 'event.foo'}
+        sentinel = {**event, 'sentinel': True}
+
+        async with self._connect(event):
+            await self.bus_client.publish(other, user_uuid='*')
+            await self.bus_client.publish(sentinel, user_uuid='*')
+            self.assertEqual(await self.websocketd_client.recv_msg(), sentinel)
+
+    async def test_users_of_a_tenant_all_receive_tenant_events(self):
+        event = {'name': 'foo', 'required_acl': 'event.foo'}
+        other_client = self._make_client()
+
+        async with self._connect(event), self._connect(
+            event, user_uuid=USER2_UUID, client=other_client
+        ):
+            await self.bus_client.publish(event, user_uuid='*')
+            self.assertEqual(event, await self.websocketd_client.recv_msg())
+            self.assertEqual(event, await other_client.recv_msg())
+
+    async def test_user_receives_tenant_events_after_another_user_left(self):
+        event = {'name': 'foo', 'required_acl': 'event.foo'}
+        other_client = self._make_client()
+
+        async with self._connect(event):
+            ended = self._ended_sessions(USER2_UUID)
+            async with self._connect(event, user_uuid=USER2_UUID, client=other_client):
+                pass
+            until.true(lambda: self._ended_sessions(USER2_UUID) > ended, timeout=5)
+
+            await self.bus_client.publish(event, user_uuid='*')
+            self.assertEqual(event, await self.websocketd_client.recv_msg())
+
+    async def test_user_receives_tenant_events_v2(self):
+        event = {'name': 'foo', 'required_acl': 'event.foo'}
+
+        async with self._connect(event, version=2):
+            await self.bus_client.publish(event, user_uuid='*')
+            self.assertEqual(
+                {'op': 'event', 'code': 0, 'data': event},
+                await self.websocketd_client.recv_msg(),
+            )
+
+    async def test_user_dont_receive_tenant_events_before_start(self):
+        event = {'name': 'foo', 'required_acl': 'event.foo'}
+
+        async with self._connect(event, start=False):
+            await self.bus_client.publish(event, user_uuid='*')
+            await self.websocketd_client.wait_for_nothing()
+
+    async def test_user_dont_receive_tenant_events_without_acl(self):
+        event = {'name': 'foo', 'required_acl': 'event.foo'}
+        forbidden = {'name': 'foo', 'required_acl': 'event.forbidden'}
+        sentinel = {**event, 'sentinel': True}
+
+        async with self._connect(event):
+            await self.bus_client.publish(forbidden, user_uuid='*')
+            await self.bus_client.publish(sentinel, user_uuid='*')
+            self.assertEqual(await self.websocketd_client.recv_msg(), sentinel)
 
     async def test_user_dont_receive_event_for_other_users(self):
         event = {'name': 'foo', 'required_acl': 'event.foo'}
@@ -273,14 +340,17 @@ class TestBus(IntegrationTest):
     @asynccontextmanager
     async def _connect(
         self,
-        event,
+        event: dict[str, Any],
         *,
-        version=1,
-        user_uuid=USER1_UUID,
-        tenant_uuid=TENANT1_UUID,
-        purpose='user',
-        admin=False,
-    ):
+        version: int = 1,
+        user_uuid: UUID = USER1_UUID,
+        tenant_uuid: UUID = TENANT1_UUID,
+        purpose: str = 'user',
+        admin: bool = False,
+        client: WebSocketdClient | None = None,
+        start: bool = True,
+    ) -> AsyncIterator[None]:
+        client = client or self.websocketd_client
         token = self.auth_client.make_token(
             user_uuid=user_uuid,
             tenant_uuid=tenant_uuid,
@@ -289,14 +359,27 @@ class TestBus(IntegrationTest):
             admin=admin,
         )
         await self.bus_client.connect()
-        await self.websocketd_client.connect_and_wait_for_init(token, version=version)
-        await self.websocketd_client.op_subscribe(event['name'])
-        await self.websocketd_client.op_start()
+        await client.connect_and_wait_for_init(token, version=version)
+        await client.op_subscribe(event['name'])
+        if start:
+            await client.op_start()
         try:
             yield
         finally:
             self.auth_client.revoke_token(token)
-            await self.websocketd_client.close()
+            await client.close()
+
+    def _make_client(self) -> WebSocketdClient:
+        client = self.asset_cls.make_websocketd(asyncio.get_running_loop())
+        self.addAsyncCleanup(client.close)
+        return client
+
+    def _ended_sessions(self, user_uuid: UUID) -> int:
+        logs = self.asset_cls.service_logs('websocketd')
+        return sum(
+            'websocket session terminated' in line and f'user={user_uuid}' in line
+            for line in logs.splitlines()
+        )
 
 
 @use_asset('base')
