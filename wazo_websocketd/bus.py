@@ -458,7 +458,7 @@ def _parse_event(content: bytes, properties: Properties) -> BusMessage:
     if isinstance(acl, bytes):
         acl = acl.decode('utf-8')
     if acl and not isinstance(acl, str):
-        raise InvalidEvent('event ACL is not a string (type: %s)', type(acl).__name__)
+        raise InvalidEvent(f'event ACL is not a string (type: {type(acl).__name__})')
 
     return BusMessage(event_name, headers, acl, message, decoded)
 

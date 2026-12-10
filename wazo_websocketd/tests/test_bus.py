@@ -130,6 +130,14 @@ class TestBusDecoding:
         with pytest.raises(InvalidEvent):
             self.consumer._decode_content(content, _properties(**headers))
 
+    def test_an_acl_of_the_wrong_type_is_named_in_the_refusal(self):
+        properties = _properties(name='foo', required_acl=2)
+
+        with pytest.raises(InvalidEvent) as refusal:
+            self.consumer._decode_content(b'{}', properties)
+
+        assert str(refusal.value) == 'event ACL is not a string (type: int)'
+
 
 class TestBusDispatching:
     def setup_method(self):
