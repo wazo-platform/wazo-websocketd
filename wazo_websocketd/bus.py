@@ -632,11 +632,13 @@ class BusConsumer:
         self._websocket = None
         try:
             # free this channel before the tenant unbinding opens one
-            await self._close_channel()
-            if self._tenant_uuid is not None:
-                await self._connection.tenant_events.unsubscribe(
-                    self._tenant_uuid, self
-                )
+            try:
+                await self._close_channel()
+            finally:
+                if self._tenant_uuid is not None:
+                    await self._connection.tenant_events.unsubscribe(
+                        self._tenant_uuid, self
+                    )
         finally:
             self._connection.remove_consumer(self)
 

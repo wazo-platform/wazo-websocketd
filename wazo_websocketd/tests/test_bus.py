@@ -460,6 +460,26 @@ class TestTenantEvents:
         await (await bob_starting).__aexit__(None, None, None)
         assert websocket.received == []
 
+    async def test_a_session_cancelled_while_leaving_receives_no_more_tenant_events(
+        self, broker, connection
+    ):
+        tenant = str(uuid4())
+        async with _user(connection, tenant) as bob:
+            await bob.bind('foo')
+            alice = await _user(connection, tenant).__aenter__()
+            await alice.bind('foo')
+            gate = broker.hold('basic_cancel')
+            alice_leaving = asyncio.create_task(alice.__aexit__(None, None, None))
+            await _settle()
+            alice_leaving.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await alice_leaving
+            gate.set()
+
+            await _publish(broker, bob, 'foo', to='*')
+
+            assert _received(alice) == []
+
     async def test_an_event_for_a_user_and_its_tenant_reaches_it_once(
         self, broker, connection
     ):

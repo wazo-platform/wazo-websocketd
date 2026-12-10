@@ -160,6 +160,8 @@ class FakeChannel:
         self.cancellation_callbacks.append(callback)
 
     async def basic_cancel(self, consumer_tag: str) -> None:
+        if gate := self._broker._gates.get('basic_cancel'):
+            await gate.wait()
         self._broker._check(self, 'basic_cancel')
 
     async def basic_client_ack(self, delivery_tag: int, multiple: bool) -> None:
